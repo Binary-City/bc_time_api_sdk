@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bc_time"
-version = "9.0.0b1"
+version = "9.0.0b2"
 description = "SDK that helps with integration via the Binary City Time API."
 readme = "README.md"
 license = "MIT"

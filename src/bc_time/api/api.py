@@ -81,14 +81,24 @@ class Api(RequestsBase):
             self.time_domain = time_domain
         if timeout is not None:
             self.timeout = timeout
-        try:
-            self.timeout = float(self.timeout) # The config file yields a str; the constructor may yield an int.
-        except (TypeError, ValueError):
-            logger.warning("Invalid timeout value %r (from the constructor or the config file); falling back to the default of %s seconds.", self.timeout, ApiConstant.DEFAULT_REQUEST_TIMEOUT)
-            self.timeout = ApiConstant.DEFAULT_REQUEST_TIMEOUT
+        # The config file yields a str; the constructor may yield an int. A
+        # value that can not be used (also zero or negative) is replaced by
+        # the default.
+        self.timeout = self._get_timeout(self.timeout)
         self.__init_time_domain()
         self.token.crypt = self.crypt
         self.token.session = self.session
+
+    def close(self) -> None:
+        """Close the session; a new one is created when next needed.
+
+        The token is kept on the session of this object. Without this the
+        token would continue to use the closed session, which reconnects on
+        the next token request and would then never be closed.
+        """
+        super().close()
+        if self.__token is not None:
+            self.__token.session = self.session
 
     def __init_config_from_file(self, file_path: str='.bc_time/config', section: str='default') -> None:
         time_config_file_path = self.__get_time_config_file_path(file_path=file_path)
@@ -153,7 +163,7 @@ class Api(RequestsBase):
             request_response = self.session.request(
                 method=http_method,
                 url=self.api_url,
-                timeout=self.timeout,
+                timeout=self._get_timeout(self.timeout),
                 **request_kwargs
             )
         except RequestException as exception:

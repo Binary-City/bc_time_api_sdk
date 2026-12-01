@@ -50,7 +50,7 @@ class Token(RequestsBase):
         self.private_key_file_path = private_key_file_path
         self.__oauth2_token_url = oauth2_token_url
         if timeout is not None:
-            self.timeout = float(timeout)
+            self.timeout = self._get_timeout(timeout)
 
     def request_token(self) -> tuple[bool, dict]:
         try:
@@ -78,7 +78,7 @@ class Token(RequestsBase):
                 request_response = self.session.post(
                     url=self.__oauth2_token_url,
                     data=data,
-                    timeout=self.timeout
+                    timeout=self._get_timeout(self.timeout)
                 )
             except RequestException as exception:
                 return False, self._get_error_response_data(
