@@ -1,4 +1,5 @@
 from datetime import datetime, timezone, timedelta
+from threading import RLock
 from requests import codes as requests_status_codes
 from requests.exceptions import RequestException
 from cryptography.hazmat.primitives import serialization, hashes
@@ -41,7 +42,7 @@ class Token(RequestsBase):
     def crypt(self, value: Crypt):
         self.__crypt = value
 
-    def __init__(self, client_id: str=None, client_secret: str=None, crypt_key: str=None, grant_type: str=None, code: str=None, private_key_file_path: str=None, oauth2_token_url: str=None, timeout: float=None) -> None:
+    def __init__(self, client_id: str = None, client_secret: str = None, crypt_key: str = None, grant_type: str = None, code: str = None, private_key_file_path: str = None, oauth2_token_url: str = None, timeout: float = None) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
         self.crypt_key = crypt_key
@@ -49,13 +50,30 @@ class Token(RequestsBase):
         self.code = code
         self.private_key_file_path = private_key_file_path
         self.__oauth2_token_url = oauth2_token_url
+        # Prevents threads that share this object from requesting a token
+        # at the same time.
+        self.__lock = RLock()
         if timeout is not None:
             self.timeout = self._get_timeout(timeout)
 
-    def request_token(self) -> tuple[bool, dict]:
+    def invalidate(self) -> None:
+        """Discard the token; the next request will acquire a new one."""
+        with self.__lock:
+            self.token = None
+            self.token_expire_as_str = None
+
+    def request_token(self) -> tuple[bool, dict | None]:
+        with self.__lock:
+            return self.__request_token()
+
+    def __request_token(self) -> tuple[bool, dict | None]:
         try:
             if self.__has_valid_token():
                 return True, None
+            if self.crypt_key is not None:
+                # A configuration mistake; raise, rather than report it as
+                # just another failed request.
+                self.crypt.validate_key()
             if not self.__validate_data():
                 return False, self._get_error_response_data(
                     request_status=RequestStatus.data_invalid,
@@ -67,7 +85,7 @@ class Token(RequestsBase):
                 # Covers a missing, unreadable, malformed or password-protected private key file (JWT grant type).
                 return False, self._get_error_response_data(
                     request_status=RequestStatus.data_invalid,
-                    error_description=f"Could not prepare the token request: {exception}"
+                    error_description=f'Could not prepare the token request: {exception}'
                 )
             if data is None:
                 return False, self._get_error_response_data(
@@ -83,15 +101,22 @@ class Token(RequestsBase):
             except RequestException as exception:
                 return False, self._get_error_response_data(
                     request_status=RequestStatus.no_response,
-                    error_description=f"No response from the token endpoint: {exception}"
+                    error_description=f'No response from the token endpoint: {exception}'
                 )
             if request_response.status_code != requests_status_codes.ok:
                 return False, self._get_error_response_data(
                     request_status=RequestStatus.response_invalid,
-                    error_description=f"The token request failed with HTTP status {request_response.status_code}."
+                    error_description=f'The token request failed with HTTP status {request_response.status_code}.'
                 )
             response_data = self._get_response_data(request_response.text)
-            if not set(('access_token', 'expires_in')).issubset(response_data.keys()):
+            if not {'access_token', 'expires_in'}.issubset(response_data):
+                if 'status' not in response_data:
+                    # Ensure that the caller can always rely on a status.
+                    response_data['status'] = RequestStatus.response_invalid
+                    response_data.setdefault(
+                        'error_description',
+                        'The token response did not contain an access token.'
+                    )
                 return False, response_data
             try:
                 token_expire = datetime.now(timezone.utc) + timedelta(seconds=float(response_data['expires_in']))
@@ -113,8 +138,14 @@ class Token(RequestsBase):
     def __has_valid_token(self) -> bool:
         if self.token is None or self.token_expire_as_str is None:
             return False
-        now = datetime.now(timezone.utc)
-        return self.token_expire_as_str > now.strftime(DateTimeFormat.MY_SQL_DATE_TIME)
+        # The token is deemed expired slightly early, so that it does not
+        # expire while a request is on its way to the API.
+        renew_at = datetime.now(timezone.utc) + timedelta(
+            seconds=ApiConstants.TOKEN_EXPIRE_MARGIN
+        )
+        return self.token_expire_as_str > renew_at.strftime(
+            DateTimeFormat.MY_SQL_DATE_TIME
+        )
 
     def __validate_data(self) -> bool:
         if self.__oauth2_token_url is None:
@@ -164,11 +195,10 @@ class Token(RequestsBase):
 
     def __get_client_secret(self) -> str:
         if self.crypt_key is not None:
-            self.crypt.data = self.client_secret
-            return self.crypt.encrypt()
+            return self.crypt.encrypt(self.client_secret)
         return self.client_secret
 
-    def __get_jwt_assertion(self, separator: str='.') -> str:
+    def __get_jwt_assertion(self, separator: str = '.') -> str:
         assertion_data = self.__get_jwt_assertion_data()
         assertion_data.append(self.__get_jwt_assertion_data_signature(
             assertion_data=assertion_data,
@@ -176,7 +206,7 @@ class Token(RequestsBase):
         ))
         return separator.join(assertion_data)
 
-    def __get_jwt_assertion_data(self, expire_in_seconds: int=60) -> list:
+    def __get_jwt_assertion_data(self, expire_in_seconds: int = 60) -> list:
         expire_datetime = datetime.now(timezone.utc) + timedelta(seconds=expire_in_seconds)
         assertion_data = [
             {'algo': CryptConstants.PHP_OPENSSL_ALGO_SHA1},
@@ -204,6 +234,5 @@ class Token(RequestsBase):
 
     def __get_password(self) -> str:
         if self.crypt_key is not None:
-            self.crypt.data = self.password
-            return self.crypt.encrypt()
+            return self.crypt.encrypt(self.password)
         return self.password

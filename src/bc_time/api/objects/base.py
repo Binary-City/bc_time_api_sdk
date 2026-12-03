@@ -8,5 +8,5 @@ class Base(ABC):
     # Public
     api = None
 
-    def __init__(self, api: Api=None) -> None:
+    def __init__(self, api: Api = None) -> None:
         self.api = Api() if api is None else api
