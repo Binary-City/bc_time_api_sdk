@@ -5,12 +5,11 @@ from bc_time.api.enumerators.status import Status
 from bc_time.api.constants.api import Api as ApiConstants
 
 class CompanyProfiles(Base):
-    def __init__(self, api: Api=None) -> None:
+    def __init__(self, api: Api = None) -> None:
         super().__init__(api)
 
-    def confirm_user_email(self, email: str, status: int=Status.active) -> dict:
-        """Email and username - in this context - are synonymous in BC Time.
-        """
+    def confirm_user_email(self, email: str, status: int = Status.active) -> dict:
+        """Email and username are synonymous in BC Time, in this context."""
         filters = {
             'filter_user_name': email,
             'filter_user_status': status,
@@ -20,7 +19,7 @@ class CompanyProfiles(Base):
             filters=filters
         )
 
-    def get_all_users_using_pagination(self, filters: dict=None, page: int=1, row_count: int=ApiConstants.DEFAULT_ROW_COUNT) -> dict:
+    def get_all_users_using_pagination(self, filters: dict = None, page: int = 1, row_count: int = ApiConstants.DEFAULT_ROW_COUNT) -> dict:
         return self.api.get_all_using_pagination(
             content_type_id=ContentType.company_profile_user_membership,
             filters=filters,

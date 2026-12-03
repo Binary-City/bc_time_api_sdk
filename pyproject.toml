@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bc_time"
-version = "9.0.0b1"
+version = "9.0.0b3"
 description = "SDK that helps with integration via the Binary City Time API."
 readme = "README.md"
 license = "MIT"
@@ -26,8 +26,17 @@ dependencies = [
     "requests>=2.32",
 ]
 
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/Binary-City/bc_time_api_sdk"
+Changelog = "https://github.com/Binary-City/bc_time_api_sdk/blob/master/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

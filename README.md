@@ -8,18 +8,18 @@ bc_time is maintained and published by [Binary City](https://bcity.me).
 # Getting started
 Assuming that you have a supported version of Python installed, you can first set up your environment with:
 
-$ python venv .venv
+$ python -m venv .venv
 ...
 $ . .venv/bin/activate
 Then, you can install bc_time from PyPI with:
 
-$ python pip install bc_time
+$ python -m pip install bc_time
 or install from source with:
 ~~~
 $ git clone git@github.com:Binary-City/bc_time_api_sdk.git
 $ cd bc_time_api_sdk
-$ python pip install -r requirements.txt
-$ python pip install -e .
+$ python -m pip install -r requirements.txt
+$ python -m pip install -e .
 ~~~
 
 # Using bc_time
@@ -159,7 +159,28 @@ When the failure was detected by the SDK itself (rather than reported by the API
 * bc_time.RequestStatus.response_json_invalid - the response could not be parsed (or decrypted) as JSON; if a crypt_key is configured, verify that it is correct.
 * bc_time.RequestStatus.data_invalid - credentials are missing or incomplete for the configured grant_type, or the private key file could not be read.
 
-An incorrectly sized crypt_key raises a ValueError immediately, as that is a configuration mistake best caught early. Diagnostic details (such as decryption failures) are logged to the 'bc_time' logger via Python's standard logging module.
+A crypt_key must be exactly 32 bytes long. Creating an Api object with a crypt_key of any other length raises a ValueError, as that is a configuration mistake best caught early. Diagnostic details (such as decryption failures) are logged to the 'bc_time' logger via Python's standard logging module.
+
+# Good to know
+* A token is acquired when first needed, and is renewed shortly before it expires. If the API rejects a token (bc_time.RequestStatus.token_invalid or bc_time.RequestStatus.token_expired), a new token is acquired and the request is sent once more. This does not apply to the grant types authorisation_code and password, of which the credentials can only be used once; the rejection is then returned.
+* The API returns at most 100 rows at a time; a row_count greater than 100 is limited to 100.
+* An Api object reuses its HTTP connection. Call its close method when done, or use it as a context manager:
+~~~
+>>> with bc_time.Api() as api:
+                employees = bc_time.Employees(api)
+                response_data = employees.get_all_using_pagination()
+~~~
+* An Api object can be shared between threads. Objects that are created without an Api object (for example bc_time.Employees()) each create their own, and thus each acquire their own token; pass the same Api object to share a token.
+
+# Running the tests
+The tests do not send any requests to BC Time, and do not use your config file.
+~~~
+$ python -m pip install -e ".[test]"
+$ python -m pytest
+~~~
+
+# Changelog
+See [CHANGELOG.md](https://github.com/Binary-City/bc_time_api_sdk/blob/master/CHANGELOG.md) for the changes per release, which includes notes on upgrading from 8.x.
 
 
 # Documentation

@@ -15,6 +15,11 @@ from bc_time.api.enumerators.request_status import RequestStatus
 
 logger = getLogger('bc_time')
 
+
+class _RequestDataError(Exception):
+    """Raised when the data of a request can not be serialised as JSON."""
+
+
 class Api(RequestsBase):
     # Private
     __crypt = None
@@ -63,7 +68,7 @@ class Api(RequestsBase):
             )
         return self.__token
 
-    def __init__(self, client_id: str=None, client_secret: str=None, crypt_key: str=None, grant_type: str=None, code: str=None, private_key_file_path: str=None, time_domain: str=None, timeout: float=None) -> None:
+    def __init__(self, client_id: str = None, client_secret: str = None, crypt_key: str = None, grant_type: str = None, code: str = None, private_key_file_path: str = None, time_domain: str = None, timeout: float = None) -> None:
         self.__init_config_from_file()
         if client_id is not None:
             self.client_id = client_id
@@ -81,23 +86,41 @@ class Api(RequestsBase):
             self.time_domain = time_domain
         if timeout is not None:
             self.timeout = timeout
-        try:
-            self.timeout = float(self.timeout) # The config file yields a str; the constructor may yield an int.
-        except (TypeError, ValueError):
-            logger.warning("Invalid timeout value %r (from the constructor or the config file); falling back to the default of %s seconds.", self.timeout, ApiConstant.DEFAULT_REQUEST_TIMEOUT)
-            self.timeout = ApiConstant.DEFAULT_REQUEST_TIMEOUT
+        # The config file yields a str; the constructor may yield an int. A
+        # value that can not be used (also zero or negative) is replaced by
+        # the default.
+        self.timeout = self._get_timeout(self.timeout)
+        if self.crypt_key is not None:
+            # A configuration mistake that is best caught early.
+            self.crypt.validate_key()
         self.__init_time_domain()
         self.token.crypt = self.crypt
         self.token.session = self.session
 
-    def __init_config_from_file(self, file_path: str='.bc_time/config', section: str='default') -> None:
+    def close(self) -> None:
+        """Close the session; a new one is created when next needed.
+
+        The token is kept on the session of this object. Without this the
+        token would continue to use the closed session, which reconnects on
+        the next token request and would then never be closed.
+        """
+        super().close()
+        if self.__token is not None:
+            self.__token.session = self.session
+
+    def __init_config_from_file(self, file_path: str = '.bc_time/config', section: str = 'default') -> None:
         time_config_file_path = self.__get_time_config_file_path(file_path=file_path)
         if time_config_file_path is None:
             return
-        config_parser = ConfigParser(inline_comment_prefixes=';')
+        # Interpolation is disabled, as a % is a valid character in a value
+        # such as client_secret or crypt_key.
+        config_parser = ConfigParser(
+            inline_comment_prefixes=';',
+            interpolation=None
+        )
         try:
             config_parser.read(time_config_file_path)
-        except ConfigParserError as exception:
+        except (ConfigParserError, UnicodeDecodeError) as exception:
             logger.warning("Could not parse the config file at '%s'; ignoring it: %s", time_config_file_path, exception)
             return
         if section not in config_parser:
@@ -112,131 +135,242 @@ class Api(RequestsBase):
                 )
 
     def __get_time_config_file_path(self, file_path: str) -> str|None:
-        time_config_file_path = f"{str(Path.home())}/{file_path}"
+        time_config_file_path = f'{str(Path.home())}/{file_path}'
         if  path_exists(time_config_file_path):
             return time_config_file_path
         # Legacy code - accommodate previous config filename.
-        time_config_file_path = f"{str(Path.home())}/.bc_time/credentials"
+        time_config_file_path = f'{str(Path.home())}/.bc_time/credentials'
         return time_config_file_path if path_exists(time_config_file_path) else None
 
     def __init_time_domain(self) -> None:
         if self.time_domain is None:
             self.time_domain = ApiConstant.TIME_DOMAIN
         if not self.time_domain.startswith(('https://', 'http://')):
-            self.time_domain = f"https://{self.time_domain}"
+            self.time_domain = f'https://{self.time_domain}'
         self.time_domain = self.time_domain.rstrip('/')
 
-    def create(self, content_type_id: ContentType, payload: dict, content_uid: int|str=None) -> dict:
-        request_token_result, request_token_response_data = self.token.request_token()
-        if not request_token_result:
-            return request_token_response_data
-        create_payload = self.__get_create_or_update_data(
-            content_type_id=content_type_id,
-            payload=payload,
-            content_uid=content_uid
+    def create(
+        self,
+        content_type_id: ContentType,
+        payload: dict,
+        content_uid: int | str = None
+    ) -> dict:
+        return self.__perform_request(
+            'post',
+            'data',
+            lambda: self.__get_create_or_update_data(
+                content_type_id=content_type_id,
+                payload=payload,
+                content_uid=content_uid
+            )
         )
-        return self.__send_api_request('post', data=create_payload)
 
-    def update(self, content_type_id: ContentType, content_uid: int|str, payload: dict) -> dict:
-        request_token_result, request_token_response_data = self.token.request_token()
-        if not request_token_result:
-            return request_token_response_data
-        update_payload = self.__get_create_or_update_data(
-            content_type_id,
-            content_uid=content_uid,
-            payload=payload
+    def update(
+        self,
+        content_type_id: ContentType,
+        content_uid: int | str,
+        payload: dict
+    ) -> dict:
+        return self.__perform_request(
+            'post',
+            'data',
+            lambda: self.__get_create_or_update_data(
+                content_type_id=content_type_id,
+                payload=payload,
+                content_uid=content_uid
+            )
         )
-        return self.__send_api_request('post', data=update_payload)
+
+    def __perform_request(
+        self,
+        http_method: str,
+        request_data_keyword: str,
+        get_request_data
+    ) -> dict:
+        """Send a request to the API, with a valid token.
+
+        If the API rejects the token (e.g. it was revoked, or it expired
+        sooner than expected), a new token is acquired and the request is
+        sent once more. get_request_data is called for every attempt, as the
+        data of a request contains the token.
+        """
+        response_data = None
+        for _ in range(2):
+            token_acquired, token_response_data = self.token.request_token()
+            if not token_acquired:
+                # If the token was rejected and could not be renewed (e.g.
+                # user credentials are discarded once used), the rejection
+                # is what the caller needs to know about.
+                if response_data is not None:
+                    return response_data
+                return token_response_data
+            try:
+                request_data = get_request_data()
+            except _RequestDataError as exception:
+                return self._get_error_response_data(
+                    request_status=RequestStatus.data_invalid,
+                    error_description=str(exception)
+                )
+            response_data = self.__send_api_request(
+                http_method,
+                **{request_data_keyword: request_data}
+            )
+            status = response_data.get('status')
+            if status not in ApiConstant.TOKEN_REJECTED_STATUSES:
+                break
+            logger.info('The API rejected the token (status %s).', status)
+            self.token.invalidate()
+        return response_data
 
     def __send_api_request(self, http_method: str, **request_kwargs) -> dict:
         try:
             request_response = self.session.request(
                 method=http_method,
                 url=self.api_url,
-                timeout=self.timeout,
+                timeout=self._get_timeout(self.timeout),
                 **request_kwargs
             )
         except RequestException as exception:
-            logger.warning("No response from the API: %s", exception)
+            logger.warning('No response from the API: %s', exception)
             return self._get_error_response_data(
                 request_status=RequestStatus.no_response,
-                error_description=f"No response from the API: {exception}"
+                error_description=f'No response from the API: {exception}'
             )
         if request_response.status_code != requests_status_codes.ok:
             return self._get_error_response_data(
                 request_status=RequestStatus.response_invalid,
-                error_description=f"The API request failed with HTTP status {request_response.status_code}."
+                error_description=(
+                    'The API request failed with HTTP status'
+                    f' {request_response.status_code}.'
+                )
             )
         return self._get_response_data(request_response.text)
 
-    def __get_create_or_update_data(self, content_type_id: ContentType, payload: dict, content_uid: int|str=None) -> dict:
+    def __get_create_or_update_data(
+        self,
+        content_type_id: ContentType,
+        payload: dict,
+        content_uid: int | str = None
+    ) -> dict:
         data = {'content_type_id': int(content_type_id)}
-        if content_uid: # Will be omitted if performing POST (1 new object).
+        if content_uid:  # Will be omitted if performing POST (1 new object).
             data['content_uid'] = content_uid
         if payload:
             if content_uid != ApiConstant.UID_POST_MANY:
                 data.update(payload)
             else:
                 data['data'] = payload
-        create_or_update_payload = {'access_token': self.token.token}
-        if self.crypt_key is not None:
-            self.crypt.data = json_dumps(data)
-            create_or_update_payload['data'] = self.crypt.encrypt()
-        else:
-            create_or_update_payload.update(data)
-        return create_or_update_payload
+        return self.__get_request_data(data)
 
-    def get_all_using_pagination(self, content_type_id: ContentType, content_uid: int=ApiConstant.UID_GET_ALL, filters: dict=None, page: int=1, row_count: int=ApiConstant.DEFAULT_ROW_COUNT) -> dict:
-        request_token_result, request_token_response_data = self.token.request_token()
-        if not request_token_result:
-            return request_token_response_data
-        request_params = self.__get_request_params(
-            content_type_id=content_type_id,
-            content_uids=[content_uid],
-            filters=filters,
-            page=page,
-            row_count=row_count
+    def __get_request_data(self, data: dict) -> dict:
+        """Return data as it is to be sent to the API, token included."""
+        request_data = {'access_token': self.token.token}
+        if self.crypt_key is None:
+            request_data.update(data)
+            return request_data
+        try:
+            json_data = json_dumps(data)
+        except (TypeError, ValueError) as exception:
+            raise _RequestDataError(
+                'The request data could not be serialised as JSON:'
+                f' {exception}'
+            ) from exception
+        request_data['data'] = self.crypt.encrypt(json_data)
+        return request_data
+
+    def get_all_using_pagination(
+        self,
+        content_type_id: ContentType,
+        content_uid: int = ApiConstant.UID_GET_ALL,
+        filters: dict = None,
+        page: int = 1,
+        row_count: int = ApiConstant.DEFAULT_ROW_COUNT
+    ) -> dict:
+        return self.__perform_request(
+            'get',
+            'params',
+            lambda: self.__get_request_params(
+                content_type_id=content_type_id,
+                content_uids=[content_uid],
+                filters=filters,
+                page=page,
+                row_count=row_count
+            )
         )
-        return self.__send_api_request('get', params=request_params)
 
-    def get_one(self, content_type_id: ContentType, content_uid: int|str) -> dict:
-        request_token_result, request_token_response_data = self.token.request_token()
-        if not request_token_result:
-            return request_token_response_data
-        request_params = self.__get_request_params(content_type_id, content_uids=[content_uid])
-        return self.__send_api_request('get', params=request_params)
+    def get_one(
+        self,
+        content_type_id: ContentType,
+        content_uid: int | str
+    ) -> dict:
+        return self.__perform_request(
+            'get',
+            'params',
+            lambda: self.__get_request_params(
+                content_type_id=content_type_id,
+                content_uids=[content_uid]
+            )
+        )
 
-    def get_many(self, content_type_id: ContentType, content_uids: list) -> dict:
+    def get_many(
+        self,
+        content_type_id: ContentType,
+        content_uids: list
+    ) -> dict:
         if not content_uids:
             return self._get_error_response_data(
                 request_status=RequestStatus.uid_invalid,
-                error_description="content_uids must contain at least one content UID."
+                error_description=(
+                    'content_uids must contain at least one content UID.'
+                )
             )
-        request_token_result, request_token_response_data = self.token.request_token()
-        if not request_token_result:
-            return request_token_response_data
-        request_params = self.__get_request_params(content_type_id, content_uids)
-        return self.__send_api_request('get', params=request_params)
+        return self.__perform_request(
+            'get',
+            'params',
+            lambda: self.__get_request_params(
+                content_type_id=content_type_id,
+                content_uids=content_uids
+            )
+        )
 
-    def __get_request_params(self, content_type_id: ContentType, content_uids: list=None, filters: dict=None, page: int=None, row_count: int=None) -> dict:
+    def __get_request_params(
+        self,
+        content_type_id: ContentType,
+        content_uids: list = None,
+        filters: dict = None,
+        page: int = None,
+        row_count: int = None
+    ) -> dict:
+        if len(content_uids) == 1:
+            content_uid = content_uids[0]
+        else:
+            content_uid = ','.join(
+                str(content_uid) for content_uid in content_uids
+            )
         data = {
             'content_type_id': int(content_type_id),
-            'content_uid': content_uids[0] if len(content_uids) == 1 else ','.join([str(content_uid) for content_uid in content_uids]),
+            'content_uid': content_uid,
         }
         if self.__can_paginate(page, row_count):
             data['page'] = page
-            data['row_count'] = row_count
+            data['row_count'] = self.__get_row_count(row_count)
         if filters is not None:
             data.update(filters)
-        request_params = {'access_token': self.token.token}
-        if self.crypt_key is not None:
-            self.crypt.data = json_dumps(data)
-            request_params['data'] = self.crypt.encrypt()
-        else:
-            request_params.update(data)
-        return request_params
+        return self.__get_request_data(data)
+
+    def __get_row_count(self, row_count: int) -> int:
+        """Return row_count, limited to the maximum that the API allows."""
+        if int(str(row_count)) <= ApiConstant.MAX_ROW_COUNT:
+            return row_count
+        logger.warning(
+            'A row_count of %s exceeds the maximum of %s that the API allows;'
+            ' using the maximum.',
+            row_count,
+            ApiConstant.MAX_ROW_COUNT
+        )
+        return ApiConstant.MAX_ROW_COUNT
 
     def __can_paginate(self, page: int, row_count: int) -> bool:
         if not Validate.is_numeric(page, min=1):
             return False
-        return Validate.is_numeric(row_count, min=1, max=ApiConstant.DEFAULT_ROW_COUNT)
+        return Validate.is_numeric(row_count, min=1)
